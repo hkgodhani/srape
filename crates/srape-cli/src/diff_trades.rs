@@ -27,7 +27,14 @@ pub fn run_diff_trades(args: &DiffTradesArgs) -> anyhow::Result<()> {
     // 1. Parse MT5 report
     eprintln!("Parsing MT5 report...");
     let report = srape_validation::trades::mt5_report::Mt5Report::from_html(&args.mt5_report)?;
-    eprintln!("  MT5: {} trades", report.trades.len());
+
+    // Filter MT5 trades to just the target day (MT5 uses dots: "2026.01.02")
+    let day_dot = args.day.replace("-", ".");
+    let day_trades: Vec<srape_validation::trades::mt5_report::Mt5Trade> = report.trades.iter()
+        .filter(|t| t.open_time.starts_with(&day_dot))
+        .cloned()
+        .collect();
+    eprintln!("  MT5: {} trades total, {} on {} (prefix: {})", report.trades.len(), day_trades.len(), args.day, day_dot);
 
     // 2. Run Rust backtest
     eprintln!("Running Rust backtest...");
@@ -59,7 +66,7 @@ pub fn run_diff_trades(args: &DiffTradesArgs) -> anyhow::Result<()> {
 
     // 3. Compare trades via FIFO matching
     let cmp = srape_validation::trades::comparator::TradeComparator::compare(
-        &report.trades, &result.trades,
+        &day_trades, &result.trades,
     );
 
     // 4. Show results
@@ -81,7 +88,7 @@ pub fn run_diff_trades(args: &DiffTradesArgs) -> anyhow::Result<()> {
 
     if let Some(mismatch) = first_entry.or(first_exit) {
         let idx = mismatch.index.min(report.trades.len().saturating_sub(1));
-        let mt5_t = &report.trades[idx];
+        let mt5_t = &day_trades[idx];
         let rust_t = &result.trades[idx.min(result.trades.len().saturating_sub(1))];
         println!("\n=== First Mismatch (Trade #{}) ===", idx + 1);
         println!("  MT5:  {} {} @ {}", mt5_t.side, mt5_t.volume, mt5_t.open_price);
