@@ -9,5 +9,7 @@ pub trait Strategy {
 
     fn on_execution(&mut self, _ctx: &Context, _result: &ExecutionResult) {}
 
+    fn avg_spread(&self) -> f64 { 0.0 }
+
     fn reset(&mut self);
 }

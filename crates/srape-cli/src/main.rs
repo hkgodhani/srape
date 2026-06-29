@@ -3,6 +3,10 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
+mod export_events;
+mod diff_trades;
+mod replay_events;
+
 #[derive(Parser)]
 #[command(name = "srape", about = "Systematic Research & Analysis Pipeline")]
 struct Cli {
@@ -51,6 +55,12 @@ enum Commands {
         #[arg(short = 'b', long, default_value = "data/research.db")]
         db: PathBuf,
     },
+    /// Export full event log from a backtest run (JSON)
+    ExportEvents(export_events::ExportEventsArgs),
+    /// Interactive tick-by-tick replay from event log
+    Replay(replay_events::ReplayEventsArgs),
+    /// Compare Rust vs MT5 trades and find first mismatch
+    DiffTrades(diff_trades::DiffTradesArgs),
     Validate {
         #[command(subcommand)]
         command: ValidateCommand,
@@ -117,6 +127,15 @@ fn main() -> Result<()> {
             let _conn = srape_data::db::open_database(&db);
             tracing::info!("Backtest using config: {} (not yet implemented)", config.display());
         }
+        Commands::ExportEvents(args) => {
+            export_events::run_export_events(&args)?;
+        }
+        Commands::Replay(args) => {
+            replay_events::run_replay_events(&args)?;
+        }
+        Commands::DiffTrades(args) => {
+            diff_trades::run_diff_trades(&args)?;
+        }
         Commands::Validate { command } => match command {
             ValidateCommand::Trades { mt5_report, rust_trades, output } => {
                 let report = srape_validation::trades::mt5_report::Mt5Report::from_html(&mt5_report)?;
@@ -173,7 +192,6 @@ fn main() -> Result<()> {
                             t.num, t.side, t.volume, t.open_price, t.close_price, t.profit);
                     }
 
-                    // Export trades as JSON if output path specified
                     if let Some(out_path) = output {
                         let out_json = serde_json::to_string_pretty(&report.trades)?;
                         std::fs::write(&out_path, out_json)?;
@@ -195,20 +213,17 @@ fn main() -> Result<()> {
                         .map(|d| d.and_utc())
                 });
 
-                // Export ticks from DuckDB to CSV (streaming)
                 if let Some(export_path) = &export {
                     let count = srape_data::db::export_ticks_csv(&conn, &symbol, start_dt, end_dt, export_path)?;
                     tracing::info!("Exported {} ticks to {}", count, export_path.display());
                 }
 
-                // Load ticks for comparison (only if comparing)
                 let ticks = if compare.is_some() {
                     srape_data::db::query_ticks(&conn, &symbol, start_dt, end_dt)?
                 } else {
                     Vec::new()
                 };
 
-                // Compare if requested
                 if let Some(compare_path) = &compare {
                     let mt5_ticks = srape_validation::ticks::TickComparator::load_from_csv(compare_path)?;
                     tracing::info!("Loaded {} ticks from {}", mt5_ticks.len(), compare_path.display());

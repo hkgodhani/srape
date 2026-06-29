@@ -475,6 +475,10 @@ impl Strategy for PendingScalper {
         "PendingScalper"
     }
 
+    fn avg_spread(&self) -> f64 {
+        self.avg_spread
+    }
+
     fn on_tick(&mut self, ctx: &Context, tick: &Tick) -> Vec<Intent> {
         self.tick_counter += 1;
         self.update_spread(tick);
