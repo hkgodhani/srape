@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
+mod compare_events;
 mod export_events;
 mod diff_trades;
 mod replay_events;
@@ -61,6 +62,8 @@ enum Commands {
     Replay(replay_events::ReplayEventsArgs),
     /// Compare Rust vs MT5 trades and find first mismatch
     DiffTrades(diff_trades::DiffTradesArgs),
+    /// Side-by-side event timeline: MT5 orders vs Rust events in a time window
+    CompareEvents(compare_events::CompareEventsArgs),
     Validate {
         #[command(subcommand)]
         command: ValidateCommand,
@@ -135,6 +138,9 @@ fn main() -> Result<()> {
         }
         Commands::DiffTrades(args) => {
             diff_trades::run_diff_trades(&args)?;
+        }
+        Commands::CompareEvents(args) => {
+            compare_events::run_compare_events(&args)?;
         }
         Commands::Validate { command } => match command {
             ValidateCommand::Trades { mt5_report, rust_trades, output } => {
