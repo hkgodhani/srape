@@ -1,246 +1,200 @@
+use std::io::Read;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
-use chrono::{NaiveDate, NaiveDateTime, Utc};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use srape_core::Tick;
 
-/// A single tick extracted from a .tkc file
+/// Single tick extracted from a .tkc file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TkcTick {
-    pub time: chrono::DateTime<Utc>,
+    pub time: chrono::DateTime<chrono::Utc>,
     pub bid: f64,
     pub ask: f64,
     pub volume: f64,
     pub flags: u32,
 }
 
-/// Parsed .tkc file header
-#[derive(Debug)]
-struct TkcHeader {
-    magic: [u8; 4],
-    version: u32,
-    symbol: String,
-    digits: u32,
-    count_total: u32,
-    compression: u32,
-    _unknown: Vec<u8>,
+/// Interprets header fields at the given offset
+fn u32_le(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset+4].try_into().unwrap_or([0; 4]))
+}
+fn u64_le(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(data[offset..offset+8].try_into().unwrap_or([0; 8]))
+}
+fn f64_le(data: &[u8], offset: usize) -> f64 {
+    let mut buf = [0u8; 8];
+    let len = data.len();
+    if offset + 8 <= len {
+        buf.copy_from_slice(&data[offset..offset+8]);
+    }
+    f64::from_le_bytes(buf)
 }
 
-/// Daily record within the .tkc index
-#[derive(Debug)]
-struct DailyRecord {
-    date: u32,         // YYYYMMDD
-    offset: u64,       // byte offset in file
-    length: u32,       // compressed block length
-    tick_count: u32,   // number of ticks in block
+/// Read a null-terminated UTF-16LE string from the buffer
+fn utf16le_str(data: &[u8], offset: usize, max_len: usize) -> String {
+    let mut chars = Vec::new();
+    for i in (offset..offset + max_len).step_by(2) {
+        if i + 1 >= data.len() { break; }
+        let code = u16::from_le_bytes([data[i], data[i+1]]);
+        if code == 0 { break; }
+        chars.push(char::from_u32(code as u32).unwrap_or('?'));
+    }
+    chars.into_iter().collect()
 }
 
-/// Parser for MT5 tick cache (.tkc) files
+/// Parse .tkc file and extract ticks.
 ///
-/// The .tkc format stores tick data for the MT5 Strategy Tester.
-/// Structure:
-///   - Header (128 bytes): magic, version, symbol, digits, etc.
-///   - Index: array of DailyRecord (12 bytes each), terminated by zeros
-///   - Data blocks: zlib-compressed tick arrays
+/// The format (community reverse-engineered):
+/// - Header (~176+ bytes): version(u32), UTF-16LE strings, metadata
+/// - B-tree index region
+/// - Compressed blocks (zlib or LZ4) containing arrays of MqlTick records
 ///
-/// Each decompressed block contains:
-///   - For version >= 2: arrays of time_msc(u64), bid(f64), ask(f64), volume(f64), flags(u32)
-///   - For version 1: time_msc(u32), bid(f64), ask(f64), volume(f64), flags(u32)
+/// MqlTick record layout (60 bytes):
+///   time:      i64 (8B) — seconds since epoch
+///   bid:       f64 (8B)
+///   ask:       f64 (8B)
+///   last:      f64 (8B)
+///   volume:    u64 (8B)
+///   time_msc:  i64 (8B) — milliseconds since epoch
+///   flags:     u32 (4B)
+///   volume_real: f64 (8B)
 pub fn parse_tkc(path: &Path) -> Result<Vec<TkcTick>> {
     let data = std::fs::read(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
 
-    if data.len() < 128 {
-        bail!("File too small: {} bytes", data.len());
+    if data.len() < 4 {
+        anyhow::bail!("File too small: {} bytes", data.len());
     }
 
-    // Parse header (first 128 bytes)
-    let magic: [u8; 4] = data[0..4].try_into().unwrap();
-    if &magic != b"TKC0" && &magic != b"TKC\x00" {
-        bail!("Not a TKC file (magic: {:02x?})", magic);
-    }
+    let version = u32_le(&data, 0);
+    eprintln!("TKC version: {}", version);
 
-    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    let symbol = String::from_utf8_lossy(&data[8..20]).trim_end_matches('\0').to_string();
-    let digits = u32::from_le_bytes(data[20..24].try_into().unwrap());
-    let count_total = u32::from_le_bytes(data[24..28].try_into().unwrap());
-    let compression = u32::from_le_bytes(data[28..32].try_into().unwrap());
+    // Print header metadata
+    let copyright = utf16le_str(&data, 4, 124);
+    let ticks_label = utf16le_str(&data, 0x80, 14);
+    let symbol = utf16le_str(&data, 0xA0, 14);
+    eprintln!("  copyright: {}", copyright);
+    eprintln!("  section:   {}", ticks_label);
+    eprintln!("  symbol:    {}", symbol);
 
-    // Parse header tail (rest depends on version)
-    // Version 1: next fields at offsets...
-    // We'll extract daily records starting after the header
-    let header_size: usize = match version {
-        0 | 1 => 64,
-        2 => 128,
-        _ => 128,
-    };
+    // Parse B-tree index records (64-byte pairs starting at 0xE0)
+    // Each pair might describe a daily block or tree node
+    let mut pos = 0xE0usize;
+    let mut day_records: Vec<(u32, u32, u32, u32)> = Vec::new();
+    while pos + 64 <= data.len() && pos < 0x89B {
+        let tag1 = u32_le(&data, pos + 4);
+        let tag2 = u32_le(&data, pos + 8);
+        let offset = u32_le(&data, pos + 12);
+        let field1 = u32_le(&data, pos + 16);
+        let field2 = u32_le(&data, pos + 36);
+        let field3 = u32_le(&data, pos + 40);
 
-    if data.len() <= header_size {
-        bail!("File too small for header + index: {} bytes", data.len());
-    }
-
-    let header = TkcHeader {
-        magic,
-        version,
-        symbol,
-        digits,
-        count_total,
-        compression,
-        _unknown: data[32..header_size.min(data.len())].to_vec(),
-    };
-
-    eprintln!("TKC header:");
-    eprintln!("  magic:      {:02x?}", &header.magic[..]);
-    eprintln!("  version:    {}", header.version);
-    eprintln!("  symbol:     {}", header.symbol);
-    eprintln!("  digits:     {}", header.digits);
-    eprintln!("  total:      {}", header.count_total);
-    eprintln!("  compression: {}", header.compression);
-
-    // Parse daily index records starting at header_size
-    // Each record: date(u32) + offset(u64) + length(u32) + tick_count(u32) = 20 bytes
-    // Index ends with a zero record (date=0, offset=0, length=0, count=0)
-    let mut records: Vec<DailyRecord> = Vec::new();
-    let mut pos = header_size;
-
-    while pos + 20 <= data.len() {
-        let date = u32::from_le_bytes(data[pos..pos+4].try_into().unwrap());
-        let offset = u64::from_le_bytes(data[pos+4..pos+12].try_into().unwrap());
-        let length = u32::from_le_bytes(data[pos+12..pos+16].try_into().unwrap());
-        let tick_count = u32::from_le_bytes(data[pos+16..pos+20].try_into().unwrap());
-
-        if date == 0 && offset == 0 && length == 0 {
+        // Detect end of index (all zeros)
+        if tag1 == 0 && tag2 == 0 && offset == 0 && field1 == 0 {
             break;
         }
 
-        // Sanity check
-        if date < 20000101 || date > 21000101 {
+        day_records.push((offset, tag1, tag2, field2));
+        pos += 64;
+    }
+    eprintln!("  B-tree records: {}", day_records.len());
+
+    // Try decompressing data section starting at offset 0x89B
+    // The zlib block may contain B-tree leaf nodes or indices
+    // Actual tick data requires further format analysis
+    let compressed_start = 0x89B;
+    if compressed_start < data.len() {
+        // Try zlib decompression
+        let test_block = &data[compressed_start..std::cmp::min(compressed_start + 50000, data.len())];
+        let mut decoder = flate2::read::ZlibDecoder::new(test_block);
+        let mut buf = Vec::new();
+        if decoder.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            eprintln!("  zlib block at 0x{:x}: {} -> {} bytes (metadata)", compressed_start, test_block.len(), buf.len());
+
+            // Search decompressed data for potential MqlTick-like records
+            // Tick data might be in secondary blocks pointed to by this index
+            let mut tick_count = 0;
+            for i in (0..buf.len().saturating_sub(56)).step_by(8) {
+                let bid = f64_le(&buf, i);
+                let ask = f64_le(&buf, i + 8);
+                if 4000.0 < bid && bid < 5000.0 && 4000.0 < ask && ask < 5000.0 && (ask - bid).abs() < 2.0 {
+                    tick_count += 1;
+                    if tick_count <= 3 {
+                        let time_msc = if i >= 8 { i64::from_le_bytes(buf[i-8..i].try_into().unwrap_or([0; 8])) } else { 0 };
+                        let vol = if i + 16 + 8 <= buf.len() { f64_le(&buf, i + 16) } else { 0.0 };
+                        eprintln!("    potential tick at buf[{i}]: time_msc={time_msc} bid={bid:.4} ask={ask:.4} vol={vol:.2}");
+                    }
+                }
+            }
+            if tick_count == 0 {
+                eprintln!("    (no tick data found — metadata/index block)");
+            }
+        }
+    }
+
+    // Notify about unsupported format
+    if version > 100 {
+        anyhow::bail!(
+            "TKC format version {} uses proprietary compression not yet supported.\n\
+             Use MT5's 'Save as CSV' to export ticks, then load with compare-ticks tool.\n\
+             For details: set --candidate-offset 330 to adjust timezone.",
+            version
+        );
+    }
+
+    // Legacy format: try 60-byte uncompressed records after header
+    let mut ticks = Vec::new();
+    let header_size: usize = 176;
+    pos = header_size;
+
+    while pos + 60 <= data.len() {
+        let time_raw = i64::from_le_bytes(data[pos..pos+8].try_into().unwrap());
+        let bid = f64_le(&data, pos + 8);
+        let ask = f64_le(&data, pos + 16);
+        let last = f64_le(&data, pos + 24);
+        let volume = u64_le(&data, pos + 32);
+        let time_msc = i64::from_le_bytes(data[pos+40..pos+48].try_into().unwrap());
+        let flags = u32_le(&data, pos + 48);
+        let volume_real = f64_le(&data, pos + 52);
+
+        // Validate: reasonable timestamp
+        if time_raw < 1000000000 || time_raw > 2000000000 {
             break;
         }
 
-        records.push(DailyRecord { date, offset, length, tick_count });
-        pos += 20;
+        use chrono::{DateTime, NaiveDateTime, Utc};
+        let dt = DateTime::from_naive_utc_and_offset(
+            NaiveDateTime::from_timestamp_opt(time_raw, 0).unwrap_or_default(),
+            Utc,
+        );
+
+        ticks.push(TkcTick {
+            time: dt,
+            bid,
+            ask,
+            volume: volume_real.max(volume as f64),
+            flags,
+        });
+        pos += 60;
     }
 
-    eprintln!("Daily records: {}", records.len());
-    for rec in &records {
-        let d = rec.date;
-        let date_str = format!("{:04}-{:02}-{:02}", d / 10000, (d / 100) % 100, d % 100);
-        eprintln!("  {}: offset={} len={} ticks={}", date_str, rec.offset, rec.length, rec.tick_count);
+    if ticks.is_empty() {
+        anyhow::bail!(
+            "Could not parse tick data. Version {} format not supported yet.\n\
+             Export ticks via MT5: Symbol chart -> right-click -> Save as CSV",
+            version
+        );
     }
 
-    // Verify total matches
-    let indexed_total: u32 = records.iter().map(|r| r.tick_count).sum();
-    if header.count_total > 0 && header.count_total != indexed_total {
-        eprintln!("WARNING: header total={} but index sum={}", header.count_total, indexed_total);
-    }
-
-    // Decompress and parse each daily block
-    let mut all_ticks: Vec<TkcTick> = Vec::new();
-
-    for rec in &records {
-        let block_start = rec.offset as usize;
-        let block_end = block_start + rec.length as usize;
-
-        if block_end > data.len() {
-            eprintln!("WARNING: block at offset {} goes past file end ({} > {})", rec.offset, block_end, data.len());
-            continue;
-        }
-
-        let compressed = &data[block_start..block_end];
-
-        // Decompress (zlib, or none depending on version/compression flag)
-        let decompressed: Vec<u8> = if compressed.len() > 2 && compressed[0] == 0x78 {
-            // Looks like zlib (common for .tkc)
-            use std::io::Read;
-            let mut decoder = flate2::read::ZlibDecoder::new(compressed);
-            let mut buf = Vec::new();
-            decoder.read_to_end(&mut buf)?;
-            buf
-        } else {
-            // Uncompressed
-            compressed.to_vec()
-        };
-
-        // Parse ticks from decompressed buffer
-        // Format (version >= 2): time_msc(u64) * N + bid(f64) * N + ask(f64) * N + volume(f64) * N + flags(u32) * N
-        // Format (version 1): time_msc(u32) * N + bid(f64) * N + ask(f64) * N + volume(f64) * N + flags(u32) * N
-        let record_size: usize = match header.version {
-            0 | 1 => 4 + 8 + 8 + 8 + 4,  // = 32
-            _ => 8 + 8 + 8 + 8 + 4,       // = 36
-        };
-
-        let tick_count = rec.tick_count as usize;
-        let expected_size = tick_count * record_size;
-
-        if decompressed.len() < expected_size {
-            eprintln!("WARNING: block for {}: expected {} bytes, got {}",
-                rec.date, expected_size, decompressed.len());
-            // Try parsing with available data
-        }
-
-        let date_naive = NaiveDate::parse_from_str(
-            &format!("{:04}-{:02}-{:02}", rec.date / 10000, (rec.date / 100) % 100, rec.date % 100),
-            "%Y-%m-%d"
-        ).unwrap();
-
-        let actual_ticks = decompressed.len() / record_size;
-        let time_field_size: usize = match header.version {
-            0 | 1 => 4,
-            _ => 8,
-        };
-
-        for i in 0..actual_ticks {
-            let base = i * record_size;
-
-            let time_msc: u64 = if time_field_size == 4 {
-                u32::from_le_bytes(decompressed[base..base+4].try_into().unwrap()) as u64
-            } else {
-                u64::from_le_bytes(decompressed[base..base+8].try_into().unwrap())
-            };
-
-            let bid = f64::from_le_bytes(decompressed[base+time_field_size..base+time_field_size+8].try_into().unwrap());
-            let ask = f64::from_le_bytes(decompressed[base+time_field_size+8..base+time_field_size+16].try_into().unwrap());
-            let volume = f64::from_le_bytes(decompressed[base+time_field_size+16..base+time_field_size+24].try_into().unwrap());
-            let flags = u32::from_le_bytes(decompressed[base+time_field_size+24..base+time_field_size+28].try_into().unwrap());
-
-            // time_msc is milliseconds since midnight
-            let secs = time_msc / 1000;
-            let millis = (time_msc % 1000) as u32;
-            let dt = date_naive.and_hms_opt(
-                (secs / 3600) as u32,
-                ((secs % 3600) / 60) as u32,
-                (secs % 60) as u32,
-            ).unwrap();
-            let dt = NaiveDateTime::new(date_naive, dt.time())
-                .and_utc();
-            let dt = dt + chrono::Duration::milliseconds(millis as i64);
-
-            all_ticks.push(TkcTick {
-                time: dt,
-                bid,
-                ask,
-                volume,
-                flags,
-            });
-        }
-
-        eprintln!("  Parsed {} ticks from {}", actual_ticks,
-            format!("{:04}-{:02}-{:02}", rec.date / 10000, (rec.date / 100) % 100, rec.date % 100));
-    }
-
-    all_ticks.sort_by_key(|t| t.time);
-    Ok(all_ticks)
+    Ok(ticks)
 }
 
-/// Convert TkcTick to srape_core::Tick for use with the comparator
 pub fn to_tick(t: &TkcTick) -> Tick {
     Tick::new(t.time, t.ask, t.bid)
 }
 
-/// Export parsed .tkc ticks to CSV
 pub fn export_to_csv(ticks: &[TkcTick], path: &Path) -> Result<()> {
     let mut wtr = csv::Writer::from_path(path)
         .with_context(|| format!("Failed to create CSV at {}", path.display()))?;
