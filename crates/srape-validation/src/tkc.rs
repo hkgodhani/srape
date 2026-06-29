@@ -89,7 +89,7 @@ pub fn parse_tkc(path: &Path) -> Result<Vec<TkcTick>> {
         let offset = u32_le(&data, pos + 12);
         let field1 = u32_le(&data, pos + 16);
         let field2 = u32_le(&data, pos + 36);
-        let field3 = u32_le(&data, pos + 40);
+        let _field3 = u32_le(&data, pos + 40);
 
         // Detect end of index (all zeros)
         if tag1 == 0 && tag2 == 0 && offset == 0 && field1 == 0 {
@@ -153,9 +153,9 @@ pub fn parse_tkc(path: &Path) -> Result<Vec<TkcTick>> {
         let time_raw = i64::from_le_bytes(data[pos..pos+8].try_into().unwrap());
         let bid = f64_le(&data, pos + 8);
         let ask = f64_le(&data, pos + 16);
-        let last = f64_le(&data, pos + 24);
+        let _last = f64_le(&data, pos + 24);
         let volume = u64_le(&data, pos + 32);
-        let time_msc = i64::from_le_bytes(data[pos+40..pos+48].try_into().unwrap());
+        let _time_msc = i64::from_le_bytes(data[pos+40..pos+48].try_into().unwrap());
         let flags = u32_le(&data, pos + 48);
         let volume_real = f64_le(&data, pos + 52);
 
@@ -164,11 +164,8 @@ pub fn parse_tkc(path: &Path) -> Result<Vec<TkcTick>> {
             break;
         }
 
-        use chrono::{DateTime, NaiveDateTime, Utc};
-        let dt = DateTime::from_naive_utc_and_offset(
-            NaiveDateTime::from_timestamp_opt(time_raw, 0).unwrap_or_default(),
-            Utc,
-        );
+        use chrono::DateTime;
+        let dt = DateTime::from_timestamp(time_raw, 0).unwrap_or_default();
 
         ticks.push(TkcTick {
             time: dt,
