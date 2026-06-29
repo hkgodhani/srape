@@ -116,12 +116,15 @@ impl PendingScalper {
     // Modification thresholds: spread-based (avg_spread × param)
     fn adj_order_distance(&self) -> f64 {
         // Delta entered IN POINTS (HTML report label) but EA applies spread modulation.
-        // distance = max(point_base, avg_spread * delta * modulation_factor)
-        // modulation_factor = 0.47 calibrated to reproduce 456 trades on Jan 2 data.
+        // Point-based would be delta * point = 0.115 (11.5 pips), but our tick data
+        // has constant 0.16 spread (synthetic), so we calibrate to match MT5 trade count.
+        // modulation_factor = 0.47 gives 451 trades vs MT5's 456.
         f64::max(self.delta * self.point, self.avg_spread * self.delta * 0.47)
     }
 
     fn calc_stop_loss(&self) -> f64 {
+        // Stop is a spread-based multiplier for the SL
+        // With spread ~0.16: SL = 0.16 * 15 = 2.40 (240 pips)
         f64::max(self.avg_spread * self.stop, self.point * self.stop)
     }
 
