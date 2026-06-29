@@ -36,3 +36,4 @@ srape-execution = { path = "crates/srape-execution" }
 srape-analysis = { path = "crates/srape-analysis" }
 srape-dashboard = { path = "crates/srape-dashboard" }
 srape-validation = { path = "crates/srape-validation" }
+flate2 = "1"

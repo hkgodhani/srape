@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use srape_core::Tick;
@@ -13,7 +13,7 @@ pub struct TickCsvRecord {
     pub bid: f64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct TickComparisonStats {
     pub source_count: usize,
     pub target_count: usize,
@@ -25,16 +25,32 @@ pub struct TickComparisonStats {
     pub target_time_range: Option<(DateTime<Utc>, DateTime<Utc>)>,
     pub bid_correlation: f64,
     pub ask_correlation: f64,
+    /// New detailed stats
+    pub exact_match_count: usize,
+    pub bid_diff_stats: PriceDiffStats,
+    pub ask_diff_stats: PriceDiffStats,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct PriceDiffStats {
+    pub mean: f64,
+    pub median: f64,
+    pub std: f64,
+    pub max: f64,
+    pub min: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub within_1pip: usize,
+    pub within_5pip: usize,
+    pub within_10pip: usize,
+    pub within_50pip: usize,
 }
 
 pub struct TickComparator;
 
 impl TickComparator {
-    /// Export ticks from DuckDB to CSV file
-    pub fn export_to_csv(
-        ticks: &[Tick],
-        path: &Path,
-    ) -> Result<()> {
+    pub fn export_to_csv(ticks: &[Tick], path: &Path) -> Result<()> {
         let mut wtr = csv::Writer::from_path(path)
             .with_context(|| format!("Failed to create CSV at {}", path.display()))?;
         wtr.write_record(["time", "ask", "bid"])
@@ -51,7 +67,6 @@ impl TickComparator {
         Ok(())
     }
 
-    /// Load ticks from CSV file (format: time,ask,bid)
     pub fn load_from_csv(path: &Path) -> Result<Vec<Tick>> {
         let mut rdr = csv::Reader::from_path(path)
             .with_context(|| format!("Failed to open CSV at {}", path.display()))?;
@@ -68,7 +83,20 @@ impl TickComparator {
             ticks.push(Tick::new(time, ask, bid));
         }
 
-        // Ensure sorted by time
+        ticks.sort_by_key(|t| t.time);
+        Ok(ticks)
+    }
+
+    /// Load ticks from CSV and apply a timezone offset to all timestamps.
+    /// `offset_minutes`: e.g. +330 for UTC+5:30.
+    pub fn load_from_csv_with_offset(path: &Path, offset_minutes: i32) -> Result<Vec<Tick>> {
+        let mut ticks = Self::load_from_csv(path)?;
+        if offset_minutes != 0 {
+            let offset = chrono::Duration::minutes(offset_minutes as i64);
+            for t in &mut ticks {
+                t.time = t.time + offset;
+            }
+        }
         ticks.sort_by_key(|t| t.time);
         Ok(ticks)
     }
@@ -102,41 +130,77 @@ impl TickComparator {
         if den.abs() < 1e-12 { 1.0 } else { num / den }
     }
 
-    /// Compare two sets of ticks.
-    ///
-    /// Both must be pre-sorted by time. `source` is the reference (expected),
-    /// `target` is the candidate (actual).
-    pub fn compare(source: &[Tick], target: &[Tick]) -> TickComparisonStats {
+    fn compute_diff_stats(diffs: &[f64], point: f64) -> PriceDiffStats {
+        if diffs.is_empty() {
+            return PriceDiffStats::default();
+        }
+        let mut sorted = diffs.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        let n = sorted.len();
+        let mean = sorted.iter().sum::<f64>() / n as f64;
+        let median = if n % 2 == 0 {
+            (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        } else {
+            sorted[n / 2]
+        };
+        let variance = sorted.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+        let std = variance.sqrt();
+        let max = *sorted.last().unwrap_or(&0.0);
+        let min = *sorted.first().unwrap_or(&0.0);
+        let p50 = sorted[(n as f64 * 0.50) as usize].min(sorted[n - 1]);
+        let p95 = sorted[(n as f64 * 0.95) as usize].min(sorted[n - 1]);
+        let p99 = sorted[(n as f64 * 0.99) as usize].min(sorted[n - 1]);
+
+        let within_1pip = sorted.iter().filter(|&&d| d <= point).count();
+        let within_5pip = sorted.iter().filter(|&&d| d <= 5.0 * point).count();
+        let within_10pip = sorted.iter().filter(|&&d| d <= 10.0 * point).count();
+        let within_50pip = sorted.iter().filter(|&&d| d <= 50.0 * point).count();
+
+        PriceDiffStats {
+            mean, median, std, max, min, p50, p95, p99,
+            within_1pip, within_5pip, within_10pip, within_50pip,
+        }
+    }
+
+    /// Compare two sets of ticks with detailed per-tick difference analysis.
+    /// `point`: tick value (e.g. 0.01 for XAUUSDm) for pip calculations.
+    pub fn compare_detailed(source: &[Tick], target: &[Tick], point: f64) -> TickComparisonStats {
         let source_count = source.len();
         let target_count = target.len();
         let source_time_range = Self::time_range(source);
         let target_time_range = Self::time_range(target);
 
-        // Walk both sorted lists in lockstep, matching within 1ms
         let mut missing = Vec::new();
         let mut extra = Vec::new();
         let mut matched = 0usize;
         let mut duplicates = 0usize;
-        let mut matched_bid = Vec::new();
-        let mut matched_ask = Vec::new();
-        let mut target_bid = Vec::new();
+        let mut exact_match_count = 0usize;
+        let mut bid_diffs = Vec::new();
+        let mut ask_diffs = Vec::new();
 
-        let mut i = 0; // source index
-        let mut j = 0; // target index
+        let mut i = 0;
+        let mut j = 0;
 
         while i < source.len() && j < target.len() {
             let diff_ms = (source[i].time - target[j].time).num_milliseconds().abs();
 
             if diff_ms <= 1 {
-                // Same tick (within 1ms tolerance)
                 matched += 1;
-                matched_bid.push(source[i].bid);
-                matched_ask.push(source[i].ask);
-                target_bid.push(target[j].bid);
+
+                let bid_diff = (source[i].bid - target[j].bid).abs();
+                let ask_diff = (source[i].ask - target[j].ask).abs();
+
+                if bid_diff.abs() < 1e-8 && ask_diff.abs() < 1e-8 {
+                    exact_match_count += 1;
+                }
+
+                bid_diffs.push(bid_diff);
+                ask_diffs.push(ask_diff);
+
                 i += 1;
                 j += 1;
 
-                // Check for duplicate target ticks at this timestamp
                 while j < target.len()
                     && (target[j].time - source[i - 1].time).num_milliseconds().abs() <= 1
                 {
@@ -144,78 +208,66 @@ impl TickComparator {
                     j += 1;
                 }
             } else if source[i].time < target[j].time {
-                // Source tick missing from target
                 missing.push(source[i].clone());
                 i += 1;
             } else {
-                // Target tick not in source
                 extra.push(target[j].clone());
                 j += 1;
             }
         }
 
-        // Remaining source ticks are all missing
         while i < source.len() {
             missing.push(source[i].clone());
             i += 1;
         }
-
-        // Remaining target ticks are all extra
         while j < target.len() {
             extra.push(target[j].clone());
             j += 1;
         }
 
-        // Correlation of matched ticks' bid/ask
-        let bid_correlation = if matched_bid.len() >= 2 {
-            Self::pearson_correlation(&matched_bid, &target_bid)
-        } else {
-            1.0
-        };
+        let bid_diff_stats = Self::compute_diff_stats(&bid_diffs, point);
+        let ask_diff_stats = Self::compute_diff_stats(&ask_diffs, point);
 
-        // For ask correlation, compare source ask with target ask of matched ticks
-        let mut target_ask = Vec::new();
-        let mut matched_ask_vec = Vec::new();
-        // Re-do correlation on matched ticks (need to reload from the same matched pairs)
-        // Actually let's just use what we already collected
-        let mut i2 = 0;
-        let mut j2 = 0;
-        while i2 < source.len() && j2 < target.len() {
-            let diff_ms = (source[i2].time - target[j2].time).num_milliseconds().abs();
-            if diff_ms <= 1 {
-                matched_ask_vec.push(source[i2].ask);
-                target_ask.push(target[j2].ask);
-                i2 += 1;
-                j2 += 1;
-                while j2 < target.len()
-                    && (target[j2].time - source[i2 - 1].time).num_milliseconds().abs() <= 1
-                {
-                    j2 += 1;
+        // Build paired arrays for correlation from the same timestamp matches
+        let mut corr_bid_src = Vec::new();
+        let mut corr_bid_tgt = Vec::new();
+        let mut corr_ask_src = Vec::new();
+        let mut corr_ask_tgt = Vec::new();
+        let mut ci = 0;
+        let mut cj = 0;
+        while ci < source.len() && cj < target.len() {
+            let d = (source[ci].time - target[cj].time).num_milliseconds().abs();
+            if d <= 1 {
+                corr_bid_src.push(source[ci].bid);
+                corr_bid_tgt.push(target[cj].bid);
+                corr_ask_src.push(source[ci].ask);
+                corr_ask_tgt.push(target[cj].ask);
+                ci += 1;
+                cj += 1;
+                while cj < target.len() && (target[cj].time - source[ci - 1].time).num_milliseconds().abs() <= 1 {
+                    cj += 1;
                 }
-            } else if source[i2].time < target[j2].time {
-                i2 += 1;
+            } else if source[ci].time < target[cj].time {
+                ci += 1;
             } else {
-                j2 += 1;
+                cj += 1;
             }
         }
-
-        let ask_correlation = if matched_ask_vec.len() >= 2 {
-            Self::pearson_correlation(&matched_ask_vec, &target_ask)
-        } else {
-            1.0
-        };
+        let bid_correlation = if corr_bid_src.len() >= 2 { Self::pearson_correlation(&corr_bid_src, &corr_bid_tgt) } else { 1.0 };
+        let ask_correlation = if corr_ask_src.len() >= 2 { Self::pearson_correlation(&corr_ask_src, &corr_ask_tgt) } else { 1.0 };
 
         TickComparisonStats {
-            source_count,
-            target_count,
-            matched,
-            missing,
-            extra,
-            duplicates,
-            source_time_range,
-            target_time_range,
-            bid_correlation,
-            ask_correlation,
+            source_count, target_count, matched, missing, extra, duplicates,
+            source_time_range, target_time_range,
+            bid_correlation, ask_correlation,
+            exact_match_count,
+            bid_diff_stats,
+            ask_diff_stats,
         }
+    }
+
+    /// Legacy compare (keep for backward compatibility)
+    pub fn compare(source: &[Tick], target: &[Tick]) -> TickComparisonStats {
+        Self::compare_detailed(source, target, 0.01)
     }
 }

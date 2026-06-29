@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 mod compare_events;
+mod compare_ticks;
 mod export_events;
 mod diff_trades;
 mod replay_events;
@@ -64,6 +65,8 @@ enum Commands {
     DiffTrades(diff_trades::DiffTradesArgs),
     /// Side-by-side event timeline: MT5 orders vs Rust events in a time window
     CompareEvents(compare_events::CompareEventsArgs),
+    /// Detailed tick comparison between two CSV files
+    CompareTicks(compare_ticks::CompareTicksArgs),
     Validate {
         #[command(subcommand)]
         command: ValidateCommand,
@@ -72,6 +75,12 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ValidateCommand {
+    Tkc {
+        #[arg(long, help = "Path to .tkc file from MT5 tester cache")]
+        tkc: PathBuf,
+        #[arg(long, help = "Export parsed ticks to CSV")]
+        export: Option<PathBuf>,
+    },
     Ticks {
         #[arg(short = 'b', long, default_value = "data/research.db")]
         db: PathBuf,
@@ -142,7 +151,18 @@ fn main() -> Result<()> {
         Commands::CompareEvents(args) => {
             compare_events::run_compare_events(&args)?;
         }
+        Commands::CompareTicks(args) => {
+            compare_ticks::run_compare_ticks(&args)?;
+        }
         Commands::Validate { command } => match command {
+            ValidateCommand::Tkc { tkc, export } => {
+                let ticks = srape_validation::tkc::parse_tkc(&tkc)?;
+                println!("Parsed {} ticks from {}", ticks.len(), tkc.display());
+                if let Some(export_path) = &export {
+                    srape_validation::tkc::export_to_csv(&ticks, export_path)?;
+                    println!("Exported to {}", export_path.display());
+                }
+            }
             ValidateCommand::Trades { mt5_report, rust_trades, output } => {
                 let report = srape_validation::trades::mt5_report::Mt5Report::from_html(&mt5_report)?;
                 println!("\n=== MT5 Report Summary ===");

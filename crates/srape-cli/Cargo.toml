@@ -12,6 +12,7 @@ srape-analysis.workspace = true
 srape-dashboard.workspace = true
 srape-validation.workspace = true
 srape-execution.workspace = true
+csv = "1"
 clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
