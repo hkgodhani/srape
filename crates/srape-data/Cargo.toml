@@ -1,0 +1,11 @@
+[package]
+name = "srape-data"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+srape-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+duckdb.workspace = true
+tracing.workspace = true

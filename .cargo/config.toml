@@ -1,0 +1,5 @@
+[build]
+rustflags = ["-L", "/usr/local/lib"]
+
+[env]
+LD_LIBRARY_PATH = "/usr/local/lib"

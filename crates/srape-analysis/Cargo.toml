@@ -1,0 +1,9 @@
+[package]
+name = "srape-analysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+srape-core.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

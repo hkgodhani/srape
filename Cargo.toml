@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "crates/srape-core",
+    "crates/srape-data",
+    "crates/srape-cli",
+    "crates/srape-strategy",
+    "crates/srape-execution",
+    "crates/srape-backtest",
+    "crates/srape-analysis",
+    "crates/srape-dashboard",
+    "crates/srape-validation",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+anyhow = "1"
+thiserror = "2"
+duckdb = { version = "1", default-features = false, features = ["chrono"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+srape-core = { path = "crates/srape-core" }
+srape-data = { path = "crates/srape-data" }
+srape-strategy = { path = "crates/srape-strategy" }
+srape-backtest = { path = "crates/srape-backtest" }
+srape-execution = { path = "crates/srape-execution" }
+srape-analysis = { path = "crates/srape-analysis" }
+srape-dashboard = { path = "crates/srape-dashboard" }
+srape-validation = { path = "crates/srape-validation" }

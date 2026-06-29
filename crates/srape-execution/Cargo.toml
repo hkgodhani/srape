@@ -1,0 +1,13 @@
+[package]
+name = "srape-execution"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+srape-core.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
